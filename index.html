@@ -9,6 +9,7 @@
 <title>Wu's Money</title>
 <link rel="apple-touch-icon" href="icon.png">
 <meta name="theme-color" content="#1A1916">
+<link rel="manifest" href="manifest.json">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;600;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
@@ -254,7 +255,8 @@ input[type="date"].fi,input[type="month"].fi{padding-right:10px;}
         <div class="si" onclick="showPage('stats');switchStatsTab('expense')" style="cursor:pointer"><span class="sl">支出</span><span class="sv exp" id="hdr-expense">$0</span></div>
         <div class="si"><span class="sl">結餘</span><span class="sv" id="hdr-surplus">$0</span></div>
       </div>
-      <div class="vt">
+      <div style="padding:12px 20px 0"><input id="tx-search" class="fi" type="search" placeholder="🔍 搜尋記錄（名稱／類別／金額／備註）" oninput="setSearch(this.value)" autocomplete="off"></div>
+    <div class="vt">
         <button class="tb active" onclick="switchView('daily',this)">每日</button>
         <button class="tb" onclick="switchView('calendar',this)">行事曆</button>
         <button class="tb" onclick="switchView('weekly',this)">每週</button>
@@ -424,6 +426,33 @@ const SYNC_KEY = 'gs_url_v1';
 let syncURL = localStorage.getItem(SYNC_KEY) || '';
 let syncPending = false;
 
+// ===== OUTBOX (failed sync ops retry queue) =====
+function outboxLoad(){try{return JSON.parse(localStorage.getItem('outbox_v1')||'[]');}catch{return[];}}
+function outboxSave(){try{localStorage.setItem('outbox_v1',JSON.stringify(outbox));}catch{}}
+let outbox = outboxLoad();
+function enqueueOutbox(op){
+  if((op.action==='saveGoals'||op.action==='saveRecur'||op.action==='savePresets') && outbox.some(o=>o.action===op.action)) return;
+  outbox.push(op); outboxSave();
+}
+async function flushOutbox(){
+  if(!syncURL || !outbox.length) return;
+  while(outbox.length){
+    const op = outbox[0];
+    try{
+      if(op.action==='addTx') await apiCall({action:'addTx', tx:op.tx});
+      else if(op.action==='updateTx') await apiCall({action:'updateTx', tx:op.tx});
+      else if(op.action==='deleteTx') await apiCall({action:'deleteTx', id:op.id});
+      else if(op.action==='saveGoals') await apiCall({action:'saveGoals', goals});
+      else if(op.action==='saveRecur') await apiCall({action:'saveRecur', recurs});
+      else if(op.action==='savePresets') await apiCall({action:'savePresets', presets:quickPresets});
+      else { outbox.shift(); outboxSave(); continue; }
+      outbox.shift(); outboxSave();
+    }catch(e){ break; }
+  }
+  if(!outbox.length) hideSyncDot();
+}
+window.addEventListener('online', ()=>{ flushOutbox(); });
+
 function getSyncURL(){ return syncURL; }
 function setSyncURL(url){
   syncURL = url.trim();
@@ -464,13 +493,19 @@ function syncLog(msg){
 
 // Pull all data from Sheets → overwrite local cache
 async function pullFromSheets(){
+  if(outbox.length){
+    await flushOutbox();
+    if(outbox.length){ toast('有未同步記錄，為免被覆蓋已暫停載入'); return false; }
+  }
   showSyncBar('正在載入…');
   try {
-    const [txs, goals_, recurs_] = await Promise.all([
+    const [txs, goals_, recurs_, presets_] = await Promise.all([
       apiCall({action:'getTx'}),
       apiCall({action:'getGoals'}),
-      apiCall({action:'getRecur'}).catch(()=>[])
+      apiCall({action:'getRecur'}).catch(()=>[]),
+      apiCall({action:'getPresets'}).catch(()=>null)
     ]);
+    if(Array.isArray(presets_)){ quickPresets = presets_; try{localStorage.setItem('quick_presets_v1',JSON.stringify(quickPresets));}catch{} }
     data.transactions = txs.map(t=>({...t, date: normaliseDate(t.date)}));
     goals = goals_;
     if(Array.isArray(recurs_) && recurs_.length) recurs = recurs_;
@@ -490,7 +525,7 @@ async function pushAddTx(tx){
 
   showSyncDot();
   try { await apiCall({action:'addTx', tx}); }
-  catch(e){ toast('同步失敗：'+e.message); console.error('pushAddTx',e); }
+  catch(e){ enqueueOutbox({action:'addTx', tx}); toast('同步失敗，已排隊重試：'+e.message); console.error('pushAddTx',e); }
   finally { hideSyncDot(); }
 }
 
@@ -498,7 +533,7 @@ async function pushUpdateTx(tx){
 
   showSyncDot();
   try { await apiCall({action:'updateTx', tx}); }
-  catch(e){ toast('更新失敗：'+e.message); console.error('pushUpdateTx',e); }
+  catch(e){ enqueueOutbox({action:'updateTx', tx}); toast('更新失敗，已排隊重試：'+e.message); console.error('pushUpdateTx',e); }
   finally { hideSyncDot(); }
 }
 
@@ -506,14 +541,34 @@ async function pushDeleteTx(id){
 
   showSyncDot();
   try { await apiCall({action:'deleteTx', id}); }
-  catch(e){ toast('刪除失敗：'+e.message); console.error('pushDeleteTx',e); }
+  catch(e){ enqueueOutbox({action:'deleteTx', id}); toast('刪除失敗，已排隊重試：'+e.message); console.error('pushDeleteTx',e); }
   finally { hideSyncDot(); }
 }
 
 async function pushGoals(){
-
-  try { await apiCall({action:'saveGoals', goals}); }
-  catch(e){ /* silent */ }
+  try {
+    let server = null;
+    try { server = await apiCall({action:'getGoals'}); } catch(e){}
+    if(Array.isArray(server) && server.length){
+      const key = g => g.name + '|' + g.deadline;
+      server.forEach(sg=>{
+        const i = goals.findIndex(g=>key(g)===key(sg));
+        if(i < 0){ goals.push(sg); }
+        else {
+          if(!goals[i].monthly) goals[i].monthly = [];
+          const have = new Set(goals[i].monthly.map(x=>x.month));
+          (sg.monthly||[]).forEach(x=>{ if(!have.has(x.month)) goals[i].monthly.push(x); });
+        }
+      });
+      try{ localStorage.setItem('goals_v1', JSON.stringify(goals)); }catch{}
+    }
+    await apiCall({action:'saveGoals', goals});
+  }
+  catch(e){ enqueueOutbox({action:'saveGoals'}); }
+}
+async function pushPresets(){
+  try { await apiCall({action:'savePresets', presets:quickPresets}); }
+  catch(e){ /* backend may not support savePresets yet — stay local-only silently */ }
 }
 
 // One-time migration: push everything from localStorage to Sheets
@@ -559,54 +614,32 @@ function goalsSave(g){try{localStorage.setItem('goals_v1',JSON.stringify(g));pus
 // Recurring expenses
 function recurLoad(){try{const d=localStorage.getItem('recur_v1');return d?JSON.parse(d):[];}catch{return[];}}
 function recurSave(r){try{localStorage.setItem('recur_v1',JSON.stringify(r));pushRecurs();}catch{}}
-async function pushRecurs(){try{await apiCall({action:'saveRecur',recurs});}catch{/* silent */}}
+async function pushRecurs(){
+  try {
+    let server = null;
+    try { server = await apiCall({action:'getRecur'}); } catch(e){}
+    if(Array.isArray(server) && server.length){
+      const ids = new Set(recurs.map(r=>String(r.id)));
+      const extra = server.filter(sr=>!ids.has(String(sr.id)));
+      if(extra.length){ recurs = [...recurs, ...extra]; try{ localStorage.setItem('recur_v1', JSON.stringify(recurs)); }catch{} }
+    }
+    await apiCall({action:'saveRecur', recurs});
+  }
+  catch(e){ enqueueOutbox({action:'saveRecur'}); }
+}
 let recurs=recurLoad();
 let data=loadLocal();
 
-if(!data.transactions.length){
-  const t=new Date(),y=t.getFullYear(),m=t.getMonth()+1,p=n=>String(n).padStart(2,'0');
-  const add=(arr,extra)=>arr.forEach(x=>data.transactions.push({...x,...extra}));
-  data.transactions=[
-    {id:1,type:'income',amount:4500,name:'四月薪金',category:'salary',date:`${y}-${p(m)}-01`,note:''},
-    {id:2,type:'income',amount:3200,name:'老婆薪金',category:'salary',date:`${y}-${p(m)}-01`,note:''},
-    {id:3,type:'expense',amount:2100,name:'租金',category:'housing',date:`${y}-${p(m)}-01`,note:''},
-    {id:4,type:'expense',amount:85.5,name:'Save-On-Foods',category:'groceries',date:`${y}-${p(m)}-02`,note:'買餸'},
-    {id:5,type:'expense',amount:12.8,name:'Tim Hortons',category:'dining',date:`${y}-${p(m)}-03`,note:''},
-    {id:6,type:'expense',amount:68,name:'Esso',category:'transport',date:`${y}-${p(m)}-04`,note:'入油'},
-    {id:7,type:'expense',amount:45.99,name:'Cado 狗糧',category:'pet',date:`${y}-${p(m)}-05`,note:''},
-    {id:8,type:'expense',amount:35,name:'Cineplex',category:'entertainment',date:`${y}-${p(m)}-06`,note:'睇戲'},
-    {id:9,type:'expense',amount:15.99,name:'Netflix',category:'subscriptions',date:`${y}-${p(m)}-07`,note:''},
-    {id:10,type:'expense',amount:22.3,name:'T&T',category:'groceries',date:`${y}-${p(m)}-09`,note:''},
-    {id:11,type:'expense',amount:89,name:'Dr. Wong',category:'health',date:`${y}-${p(m)}-10`,note:'睇醫生'},
-    {id:12,type:'expense',amount:48.5,name:'蒸氣鴨',category:'dining',date:`${y}-${p(m)}-11`,note:'同老婆食飯'},
-    {id:13,type:'expense',amount:19.99,name:'Spotify',category:'subscriptions',date:`${y}-${p(m)}-12`,note:''},
-    {id:14,type:'expense',amount:120,name:'Coursera',category:'growth',date:`${y}-${p(m)}-13`,note:''},
-    {id:15,type:'expense',amount:55,name:'電影娛樂',category:'entertainment',date:`${y}-${p(m)}-14`,note:''},
-  ];
-  for(let i=1;i<=3;i++){
-    let pm=m-i,py=y;if(pm<=0){pm+=12;py--;}
-    const pp=n=>String(n).padStart(2,'0');
-    [
-      {id:200+i*10,type:'expense',amount:2100,name:'租金',category:'housing',date:`${py}-${pp(pm)}-01`},
-      {id:200+i*10+1,type:'expense',amount:70+i*15,name:'超市買餸',category:'groceries',date:`${py}-${pp(pm)}-03`},
-      {id:200+i*10+2,type:'expense',amount:30+i*12,name:'出街食飯',category:'dining',date:`${py}-${pp(pm)}-05`},
-      {id:200+i*10+3,type:'expense',amount:65,name:'Esso',category:'transport',date:`${py}-${pp(pm)}-08`},
-      {id:200+i*10+4,type:'income',amount:4500,name:'薪金',category:'salary',date:`${py}-${pp(pm)}-01`},
-      {id:200+i*10+5,type:'income',amount:3200,name:'老婆薪金',category:'salary',date:`${py}-${pp(pm)}-01`},
-      {id:200+i*10+6,type:'expense',amount:15.99,name:'Netflix',category:'subscriptions',date:`${py}-${pp(pm)}-07`},
-      {id:200+i*10+7,type:'expense',amount:25+i*8,name:'娛樂',category:'entertainment',date:`${py}-${pp(pm)}-15`},
-    ].forEach(x=>data.transactions.push({...x,note:''}));
-  }
-  saveLocal();
-}
+// (demo seed data removed — empty means empty)
 
 // ===== DEDUPE (fixes duplicate rows sharing the same id) =====
 function dedupeTransactions(){
   const seen = new Set();
   let removed = 0;
   data.transactions = data.transactions.filter(t=>{
-    if(seen.has(t.id)){ removed++; return false; }
-    seen.add(t.id);
+    const k = String(t.id);
+    if(seen.has(k)){ removed++; return false; }
+    seen.add(k);
     return true;
   });
   if(removed) saveLocal();
@@ -620,7 +653,7 @@ function manualDedupe(){
 
 // ===== QUICK LOG PRESETS =====
 function quickPresetsLoad(){try{const d=localStorage.getItem('quick_presets_v1');return d?JSON.parse(d):[];}catch{return[];}}
-function quickPresetsSave(p){try{localStorage.setItem('quick_presets_v1',JSON.stringify(p));}catch{}}
+function quickPresetsSave(p){try{localStorage.setItem('quick_presets_v1',JSON.stringify(p));}catch{} pushPresets();}
 let quickPresets = quickPresetsLoad();
 
 function openQuickPanel(){
@@ -632,7 +665,7 @@ function openQuickPanel(){
     return `<div onclick="confirmQuickLog('${p.id}')" style="display:flex;align-items:center;gap:12px;padding:14px 4px;border-bottom:1px solid var(--border);cursor:pointer">
       <div class="tic" style="background:${cat.color}22">${cat.icon}</div>
       <div style="flex:1;min-width:0">
-        <div style="font-size:14px;font-weight:600">${p.name}</div>
+        <div style="font-size:14px;font-weight:600">${esc(p.name)}</div>
         <div style="font-size:11px;color:var(--text3);margin-top:1px">${cat.label}</div>
       </div>
       <div style="font-family:var(--mono);font-size:15px;font-weight:700;color:${color}">${sign}$${fmt(p.amount)}</div>
@@ -663,7 +696,7 @@ function confirmQuickLog(id){
     <div style="padding:0 20px 8px;display:flex;align-items:center;gap:12px">
       <div class="tic" style="background:${cat.color}22;width:46px;height:46px;font-size:22px">${cat.icon}</div>
       <div style="flex:1">
-        <div style="font-size:16px;font-weight:700">${p.name}</div>
+        <div style="font-size:16px;font-weight:700">${esc(p.name)}</div>
         <div style="font-size:12px;color:var(--text3);margin-top:2px">${cat.label} · ${td}</div>
       </div>
       <div style="font-family:var(--mono);font-size:22px;font-weight:700;color:${color}">${sign}$${fmt(p.amount)}</div>
@@ -696,7 +729,7 @@ function renderQuickPresetSection(){
     return `<div style="display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--border);">
       <div style="font-size:22px">${cat.icon}</div>
       <div style="flex:1;min-width:0">
-        <div style="font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${p.name}</div>
+        <div style="font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.name)}</div>
         <div style="font-size:11px;color:var(--text3);margin-top:1px">${cat.label} · <span style="font-family:var(--mono)">$${fmt(p.amount)}</span></div>
       </div>
       <div style="display:flex;gap:6px;flex-shrink:0">
@@ -786,7 +819,8 @@ function deleteQuickPreset(i){
 }
 
 // ===== STATE =====
-let curPage='transactions',curView='daily';
+let curPage='transactions',curView='daily',searchQuery='';
+function setSearch(v){ searchQuery = String(v||'').trim().toLowerCase(); renderTxPage(); }
 let curMonth=new Date();curMonth.setDate(1);
 let selNec='necessary',selCat=null,selInc=null,curType='expense';
 let amtStr='',editId=null,detailId=null,charts={};
@@ -852,9 +886,10 @@ function dayChip(dateStr){
   const dow=localDay(dateStr);
   return `<span style="display:inline-block;background:var(--text3);color:var(--card);font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;font-family:var(--mono);letter-spacing:.3px">${DAY_NAMES[dow]}</span>`;
 }
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmt(n){
   if(!n)return'0';
-  return n>=1000?n.toLocaleString('en-CA',{maximumFractionDigits:0}):n.toLocaleString('en-CA',{minimumFractionDigits:2,maximumFractionDigits:2});
+  return n.toLocaleString('en-CA',{minimumFractionDigits:2,maximumFractionDigits:2});
 }
 
 // ===== SUMMARY BAR =====
@@ -869,12 +904,33 @@ function updateSummaryBar(){
 
 // ===== VIEWS =====
 function switchView(v,btn){curView=v;document.querySelectorAll('.tb').forEach(b=>b.classList.remove('active'));btn.classList.add('active');renderTxPage();}
-function renderTxPage(){updateLabels();updateSummaryBar();const el=document.getElementById('tx-content');const views={daily:dailyView,calendar:calView,weekly:weeklyView,monthly:monthlyView,summary:summaryView};el.innerHTML=(views[curView]||dailyView)();}
+function renderTxPage(){
+  updateLabels();updateSummaryBar();
+  const el=document.getElementById('tx-content');
+  if(searchQuery){
+    const q = searchQuery;
+    const hits = data.transactions.filter(t=>{
+      const cat = t.type==='income'?getInc(t.category):getSub(t.category);
+      return (t.name||'').toLowerCase().includes(q) || cat.label.toLowerCase().includes(q)
+        || String(t.category).toLowerCase().includes(q) || String(t.amount).includes(q) || (t.note||'').toLowerCase().includes(q);
+    }).slice().sort((a,b)=>b.date.localeCompare(a.date));
+    if(!hits.length){ el.innerHTML = '<div class="es"><div class="esi">🔍</div><div class="est">揾唔到符合「' + esc(searchQuery) + '」嘅記錄</div></div>'; return; }
+    const byD = {}; hits.forEach(t=>{ if(!byD[t.date]) byD[t.date]=[]; byD[t.date].push(t); });
+    el.innerHTML = '<div style="padding:12px 20px 0;font-size:12px;color:var(--text3)">共 ' + hits.length + ' 筆（所有月份）</div>' +
+      Object.keys(byD).sort((a,b)=>b.localeCompare(a)).map(date=>{
+        const [yy,mm,dd] = date.split('-').map(Number);
+        return `<div class="dg"><div class="dh"><span class="dd">${yy}年${mm}月${dd}日 ${dayChip(date)}</span></div>${byD[date].map(txItem).join('')}</div>`;
+      }).join('');
+    return;
+  }
+  const views={daily:dailyView,calendar:calView,weekly:weeklyView,monthly:monthlyView,summary:summaryView};
+  el.innerHTML=(views[curView]||dailyView)();
+}
 
 function txItem(t){
   const cat=t.type==='income'?getInc(t.category):getSub(t.category);
   const sign=t.type==='income'?'+':'-';
-  return`<div class="ti" onclick="directEdit('${t.id}')"><div class="tic" style="background:${cat.color}22">${cat.icon}</div><div class="tii"><div class="tn">${t.name||cat.label}</div><div class="tm">${cat.label}</div></div><div class="ta ${t.type}">${sign}$${fmt(t.amount)}</div></div>`;
+  return`<div class="ti" onclick="directEdit('${t.id}')"><div class="tic" style="background:${cat.color}22">${cat.icon}</div><div class="tii"><div class="tn">${esc(t.name||cat.label)}</div><div class="tm">${cat.label}</div></div><div class="ta ${t.type}">${sign}$${fmt(t.amount)}</div></div>`;
 }
 
 function dailyView(){
@@ -972,9 +1028,13 @@ function renderExpenseStats(){
   const te=m6.map(({y,m})=>data.transactions.filter(t=>{const[ty,tm]=t.date.split('-').map(Number);return ty===y&&tm===m&&t.type==='expense';}).reduce((s,t)=>s+t.amount,0));
   const ti=m6.map(({y,m})=>data.transactions.filter(t=>{const[ty,tm]=t.date.split('-').map(Number);return ty===y&&tm===m&&t.type==='income';}).reduce((s,t)=>s+t.amount,0));
 
+  const pmDate=new Date(curMonth.getFullYear(),curMonth.getMonth()-1,1);
+  const pmCt={}; mTxs(pmDate).filter(t=>t.type==='expense').forEach(t=>{pmCt[t.category]=(pmCt[t.category]||0)+t.amount;});
   const rows=ce.map(([id,v])=>{
     const cat=getSub(id),pct=totE?((v/totE)*100).toFixed(1):'0',n=necOf(id);
-    return`<div class="cr" onclick="openCDP('${id}')"><div class="cdot2" style="background:${cat.color}"></div><div class="cri"><div class="crn">${cat.icon} ${cat.label}</div><div class="crs">${n==='necessary'?'必要':'非必要'}</div></div><div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px"><div class="cv">$${fmt(v)}</div><div class="cp">${pct}%</div></div><div style="color:var(--text3);margin-left:4px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>`;
+    const pv=pmCt[id]||0;
+    const dTxt = pv ? (v>pv?` · <span style="color:var(--expense)">▲ 比上月多 $${fmt(v-pv)}</span>` : v<pv?` · <span style="color:var(--income)">▼ 比上月少 $${fmt(pv-v)}</span>` : ' · 同上月一樣') : '';
+    return`<div class="cr" onclick="openCDP('${id}')"><div class="cdot2" style="background:${cat.color}"></div><div class="cri"><div class="crn">${cat.icon} ${cat.label}</div><div class="crs">${n==='necessary'?'必要':'非必要'}${dTxt}</div></div><div style="display:flex;flex-direction:column;align-items:flex-end;gap:2px"><div class="cv">$${fmt(v)}</div><div class="cp">${pct}%</div></div><div style="color:var(--text3);margin-left:4px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>`;
   }).join('');
 
   // Build transaction list grouped by date
@@ -1213,11 +1273,22 @@ function renderGoals(){
     el.innerHTML = '<div class="es" style="margin-top:40px"><div class="esi">🎯</div><div class="est">未有目標<br>點擊下方按鈕建立第一個</div></div><div style="padding:20px"><button onclick="openGoalModal()" style="width:100%;padding:16px;background:var(--accent);color:white;border:none;border-radius:var(--radius);font-size:15px;font-weight:700;font-family:var(--font);cursor:pointer;">+ 新增儲蓄目標</button></div>';
     return;
   }
+  // Auto-count: 'saving' category transactions fill goals in deadline order
+  const savingPool = data.transactions.filter(t=>t.type==='expense'&&t.category==='saving').reduce((s,t)=>s+Number(t.amount||0),0);
+  let poolLeft = savingPool;
+  const autoByIdx = {};
+  goals.map((g,gi)=>({g,gi})).sort((a,b)=>String(a.g.deadline).localeCompare(String(b.g.deadline))).forEach(({g,gi})=>{
+    const manual = (g.monthly||[]).reduce((s,x)=>s+Number(x.amount||0),0);
+    const alloc = Math.min(poolLeft, Math.max(parseFloat(g.target)-manual, 0));
+    autoByIdx[gi] = alloc; poolLeft -= alloc;
+  });
   const cards = goals.map((g,gi)=>{
     const target = parseFloat(g.target);
     const deadline = new Date(g.deadline+'-01');
-    // Sum monthly savings for this goal
-    const totalSaved = (g.monthly||[]).reduce((s,x)=>s+x.amount,0);
+    // Manual monthly entries + auto-counted saving-category transactions
+    const manualSaved = (g.monthly||[]).reduce((s,x)=>s+x.amount,0);
+    const autoSaved = autoByIdx[gi]||0;
+    const totalSaved = manualSaved + autoSaved;
     const pct = Math.min((totalSaved/target)*100,100);
     const remaining = Math.max(target - totalSaved, 0);
     // Time remaining
@@ -1236,7 +1307,7 @@ function renderGoals(){
     return `<div style="background:var(--card);border-radius:var(--radius);border:1px solid var(--border);padding:18px;margin:0 20px 14px;">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px">
         <div>
-          <div style="font-size:16px;font-weight:700">${g.name}</div>
+          <div style="font-size:16px;font-weight:700">${esc(g.name)}</div>
           <div style="font-size:11px;color:var(--text3);margin-top:2px">${gy}年${gm}月目標 · ${timeStr}</div>
         </div>
         <div style="display:flex;gap:8px">
@@ -1254,7 +1325,7 @@ function renderGoals(){
           <div style="width:${pct}%;height:100%;background:${barColor};border-radius:8px;transition:width .5s"></div>
         </div>
         <div style="display:flex;justify-content:space-between;margin-top:6px">
-          <span style="font-size:11px;color:var(--text3)">${pct.toFixed(1)}% 完成</span>
+          <span style="font-size:11px;color:var(--text3)">${pct.toFixed(1)}% 完成${autoSaved>0?`（含自動計入儲蓄類別 $${fmt(autoSaved)}）`:''}</span>
           <span style="font-size:11px;color:var(--text3)">還需 $${fmt(remaining)}</span>
         </div>
       </div>
@@ -1304,7 +1375,7 @@ function openGoalEditModal(gi){
     <div class="mh2"></div>
     <div class="mhdr"><span class="mti">編輯目標</span><button class="mcl" onclick="this.closest('.mo').remove()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
     <div class="ff" style="padding-bottom:8px">
-      <div class="ffi"><div class="ffl">目標名稱</div><input class="fi" id="ge-name" type="text" value="${g.name}"></div>
+      <div class="ffi"><div class="ffl">目標名稱</div><input class="fi" id="ge-name" type="text" value="${esc(g.name)}"></div>
       <div class="ffi"><div class="ffl">目標金額 ($)</div><input class="fi" id="ge-target" type="number" inputmode="decimal" value="${g.target}"></div>
       <div class="ffi"><div class="ffl">目標達成月份</div><input class="fi" id="ge-deadline" type="month" value="${g.deadline}"></div>
     </div>
@@ -1337,7 +1408,7 @@ function openGoalUpdateModal(gi){
   const ov = document.createElement('div'); ov.className='mo open'; ov.style.zIndex='400';
   ov.innerHTML = `<div class="msh" onclick="event.stopPropagation()">
     <div class="mh2"></div>
-    <div class="mhdr"><span class="mti">更新儲蓄 — ${g.name}</span><button class="mcl" onclick="this.closest('.mo').remove()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
+    <div class="mhdr"><span class="mti">更新儲蓄 — ${esc(g.name)}</span><button class="mcl" onclick="this.closest('.mo').remove()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
     <div class="ff" style="padding-bottom:8px">
       <div class="ffi"><div class="ffl">月份</div><input class="fi" id="gu-month" type="month" value="${defMonth}"></div>
       <div class="ffi"><div class="ffl">今個月儲咗幾多 ($)</div><input class="fi" id="gu-amount" placeholder="例：1200" type="number" inputmode="decimal"></div>
@@ -1379,6 +1450,13 @@ function deleteGoal(gi){
 // startDate: YYYY-MM-DD (anchor date)
 // lastGenerated: YYYY-MM (last month we generated for)
 
+function skipRecurOccurrence(t){
+  if(!t || t.recurId == null || t.recurId === '') return;
+  const r = recurs.find(x=>String(x.id)===String(t.recurId));
+  if(!r) return;
+  if(!Array.isArray(r.skipped)) r.skipped = [];
+  if(!r.skipped.includes(t.date)){ r.skipped.push(t.date); recurSave(recurs); }
+}
 function recurGenerate(){
   const today = new Date();
   today.setHours(0,0,0,0);
@@ -1387,6 +1465,7 @@ function recurGenerate(){
     if(!r.active) return;
     const dates = recurDates(r, today);
     dates.forEach(dateStr=>{
+      if((r.skipped||[]).includes(dateStr)) return;
       // String() cast fixes string/number mismatch from Sheets returning recurId as string
       const exists = data.transactions.some(t=>
         (t.recurId != null && t.recurId !== '' && String(t.recurId)===String(r.id) && t.date===dateStr) ||
@@ -1395,7 +1474,7 @@ function recurGenerate(){
       if(!exists){
         const tx = {
           id: Date.now()+Math.floor(Math.random()*10000),
-          type:'expense', amount:r.amount,
+          type: r.type==='income' ? 'income' : 'expense', amount:r.amount,
           name:r.name, category:r.category,
           date:dateStr, note:'🔁 定期', recurId:r.id
         };
@@ -1435,14 +1514,15 @@ function recurDates(r, upTo){
 
 function renderRecurSection(){
   const items = recurs.map((r,i)=>{
-    const cat = getSub(r.category);
+    const isInc = r.type==='income';
+    const cat = isInc ? getInc(r.category) : getSub(r.category);
     const freqLabel = r.freq==='monthly'?'每月':'每兩週';
     const statusColor = r.active?'var(--income)':'var(--text3)';
     return `<div style="display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--border);">
       <div style="font-size:22px">${cat.icon}</div>
       <div style="flex:1;min-width:0">
-        <div style="font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${r.name}</div>
-        <div style="font-size:11px;color:var(--text3);margin-top:1px">${freqLabel} · 由 ${r.startDate} 起 · <span style="font-family:var(--mono)">$${fmt(r.amount)}</span></div>
+        <div style="font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.name)}</div>
+        <div style="font-size:11px;color:var(--text3);margin-top:1px">${freqLabel} · 由 ${r.startDate} 起 · <span style="font-family:var(--mono);color:${isInc?'var(--income)':'inherit'}">${isInc?'+':'-'}$${fmt(r.amount)}</span></div>
       </div>
       <div style="display:flex;gap:6px;flex-shrink:0">
         <button onclick="toggleRecur(${i})" style="padding:5px 8px;background:${r.active?'#FEF3C7':'var(--bg2)'};border:none;border-radius:6px;font-size:11px;font-weight:600;color:${r.active?'#92400E':'var(--text3)'};cursor:pointer;font-family:var(--font)">${r.active?'暫停':'啟用'}</button>
@@ -1453,7 +1533,7 @@ function renderRecurSection(){
   return items;
 }
 
-function openRecurModal(){
+function openRecurModal(preType){
   const _tr=new Date(),today=`${_tr.getFullYear()}-${String(_tr.getMonth()+1).padStart(2,'0')}-${String(_tr.getDate()).padStart(2,'0')}`;
   const ov = document.createElement('div'); ov.className='mo open'; ov.style.zIndex='400';
   const allCats = [...EXP.necessary.subs, ...EXP.unnecessary.subs];
@@ -1462,6 +1542,12 @@ function openRecurModal(){
     <div class="mh2"></div>
     <div class="mhdr"><span class="mti">新增定期支出</span><button class="mcl" onclick="this.closest('.mo').remove()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div>
     <div class="ff" style="padding-bottom:8px">
+      <div class="ffi"><div class="ffl">類型</div>
+        <div style="display:flex;gap:8px">
+          <button id="rc-type-exp" onclick="setRecurType('expense')" style="flex:1;padding:10px;border-radius:var(--radius-sm);border:2px solid var(--accent);background:var(--accent);color:white;font-size:13px;font-weight:600;cursor:pointer;font-family:var(--font)">支出</button>
+          <button id="rc-type-inc" onclick="setRecurType('income')" style="flex:1;padding:10px;border-radius:var(--radius-sm);border:2px solid var(--border);background:var(--bg2);color:var(--text2);font-size:13px;font-weight:600;cursor:pointer;font-family:var(--font)">收入</button>
+        </div>
+      </div>
       <div class="ffi"><div class="ffl">描述</div><input class="fi" id="rc-name" placeholder="例：Strata 管理費" type="text"></div>
       <div class="ffi"><div class="ffl">金額 ($)</div><input class="fi" id="rc-amount" placeholder="例：450" type="number" inputmode="decimal"></div>
       <div class="ffi"><div class="ffl">類別</div><select class="fi" id="rc-cat">${catOpts}</select></div>
@@ -1478,6 +1564,22 @@ function openRecurModal(){
   ov.addEventListener('click',e=>{if(e.target===ov)ov.remove();});
   document.body.appendChild(ov);
   ov._recurFreq = 'monthly';
+  ov._recurType = 'expense';
+  if(preType==='income') setRecurType('income');
+}
+function setRecurType(tp){
+  const ov = document.querySelector('.mo.open'); if(!ov) return;
+  ov._recurType = tp;
+  const on = 'flex:1;padding:10px;border-radius:var(--radius-sm);border:2px solid var(--accent);background:var(--accent);color:white;font-size:13px;font-weight:600;cursor:pointer;font-family:var(--font)';
+  const off = 'flex:1;padding:10px;border-radius:var(--radius-sm);border:2px solid var(--border);background:var(--bg2);color:var(--text2);font-size:13px;font-weight:600;cursor:pointer;font-family:var(--font)';
+  const eb = document.getElementById('rc-type-exp'), ib = document.getElementById('rc-type-inc');
+  if(eb) eb.style.cssText = tp==='expense' ? on : off;
+  if(ib) ib.style.cssText = tp==='income' ? on : off;
+  const sel = document.getElementById('rc-cat');
+  if(sel){
+    const cats = tp==='income' ? INC_CATS : [...EXP.necessary.subs, ...EXP.unnecessary.subs];
+    sel.innerHTML = cats.map(c=>`<option value="${c.id}">${c.icon} ${c.label}</option>`).join('');
+  }
 }
 
 function setRecurFreq(f){
@@ -1501,7 +1603,7 @@ function submitRecur(btn){
   if(!name){toast('請輸入描述');return;}
   if(!amount||amount<=0){toast('請輸入有效金額');return;}
   if(!startDate){toast('請選擇開始日期');return;}
-  const r = {id: Date.now(), name, amount, category, freq, startDate, active:true};
+  const r = {id: Date.now(), name, amount, category, freq, startDate, active:true, type: ov._recurType || 'expense'};
   recurs.push(r);
   recurSave(recurs);
   ov.remove();
@@ -1551,6 +1653,9 @@ function renderSettings(){
     <div class="gs">
       <div class="gst">資料</div>
       <div class="sr" onclick="expCSV()"><div class="sri" style="background:#E3F2FD">📤</div><div class="srt"><div class="srl">匯出 CSV</div><div class="srs">下載所有記錄</div></div><div class="sra"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>
+      <div class="sr" onclick="expJSON()"><div class="sri" style="background:#E8F5E9">💾</div><div class="srt"><div class="srl">匯出 JSON 備份</div><div class="srs">連目標、定期、快速預設一齊備份</div></div><div class="sra"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>
+      <div class="sr" onclick="document.getElementById('import-file').click()"><div class="sri" style="background:#FFF3E0">📥</div><div class="srt"><div class="srl">匯入 JSON 備份</div><div class="srs">會取代現有記錄，匯入前會再確認</div></div><div class="sra"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>
+      <input type="file" id="import-file" accept="application/json,.json" style="display:none" onchange="importJSON(this)">
       <div class="sr" onclick="manualDedupe()"><div class="sri" style="background:#FFF3E0">🧹</div><div class="srt"><div class="srl">掃描重複記錄</div><div class="srs">移除 id 相同嘅重複記錄</div></div><div class="sra"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>
     </div>
 
@@ -1574,7 +1679,7 @@ function renderSettings(){
 
     <div class="gs">
       <div class="gst">固定收入</div>
-      <div class="sr" onclick="toast('固定收入設定即將推出')"><div class="sri" style="background:#E8F5E9">💰</div><div class="srt"><div class="srl">設定固定月收入</div><div class="srs">薪金等每月自動入帳</div></div><div class="sra"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>
+      <div class="sr" onclick="openRecurModal('income')"><div class="sri" style="background:#E8F5E9">💰</div><div class="srt"><div class="srl">設定固定收入</div><div class="srs">薪金等每月／每兩週自動入帳</div></div><div class="sra"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18l6-6-6-6"/></svg></div></div>
     </div>
 
     <div class="gs">
@@ -1615,9 +1720,52 @@ async function testConnection(){
   }
 }
 
+function expJSON(){
+  const payload = { app:'WusMoney', version:2, exportedAt:new Date().toISOString(),
+    transactions:data.transactions, goals, recurs, quickPresets };
+  const b=new Blob([JSON.stringify(payload,null,2)],{type:'application/json;charset=utf-8;'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(b);
+  a.download='wusmoney-backup-' + new Date().toISOString().slice(0,10) + '.json';a.click();
+  toast('已匯出 JSON 備份 ✓');
+}
+function importJSON(input){
+  const f = input.files && input.files[0]; if(!f) return;
+  const rd = new FileReader();
+  rd.onload = async ()=>{
+    try{
+      const j = JSON.parse(rd.result);
+      if(!j || !Array.isArray(j.transactions)) throw new Error('格式不符');
+      if(!confirm(`匯入備份將會取代現有 ${data.transactions.length} 筆記錄，改用備份入面 ${j.transactions.length} 筆。確定？`)) return;
+      data.transactions = j.transactions.map(t=>({...t, date: normaliseDate(t.date)}));
+      if(Array.isArray(j.goals)) goals = j.goals;
+      if(Array.isArray(j.recurs)) recurs = j.recurs;
+      if(Array.isArray(j.quickPresets)) quickPresets = j.quickPresets;
+      saveLocal();
+      try{ localStorage.setItem('goals_v1', JSON.stringify(goals)); }catch{}
+      try{ localStorage.setItem('recur_v1', JSON.stringify(recurs)); }catch{}
+      try{ localStorage.setItem('quick_presets_v1', JSON.stringify(quickPresets)); }catch{}
+      toast('匯入完成，正在同步上雲端…');
+      try{
+        await apiCall({action:'syncTx', transactions:data.transactions});
+        await apiCall({action:'saveGoals', goals});
+        await apiCall({action:'saveRecur', recurs});
+        toast('匯入完成並已同步 ✓');
+      }catch(e){ enqueueOutbox({action:'saveGoals'}); enqueueOutbox({action:'saveRecur'}); toast('已匯入本機；雲端同步失敗，已排隊重試'); }
+      render(curPage);
+    }catch(e){ toast('匯入失敗：' + e.message); }
+    input.value = '';
+  };
+  rd.readAsText(f);
+}
 function expCSV(){
-  const h=['日期','類型','金額','描述','類別','備註'],r=data.transactions.map(t=>[t.date,t.type==='income'?'收入':'支出',t.amount,t.name,t.category,t.note||''].join(','));
-  const b=new Blob(['\uFEFF'+[h.join(','),...r].join('\n')],{type:'text/csv;charset=utf-8;'});
+  const q = v => '"' + String(v??'').replace(/"/g,'""') + '"';
+  const h = ['日期','類型','金額','描述','類別','備註','ID'];
+  const r = data.transactions.map(t=>[
+    t.date, t.type==='income'?'收入':'支出', t.amount, t.name,
+    t.type==='income'?getInc(t.category).label:getSub(t.category).label,
+    t.note||'', t.id
+  ].map(q).join(','));
+  const b=new Blob(['\uFEFF'+[h.map(q).join(','),...r].join('\n')],{type:'text/csv;charset=utf-8;'});
   const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='家計簿.csv';a.click();toast('已匯出 CSV ✓');
 }
 
@@ -1770,12 +1918,13 @@ function submitTx(){
   if(!isInc&&!selCat){toast('請選擇類別');submitInProgress=false;return;}
   if(isInc&&!selInc){toast('請選擇收入類別');submitInProgress=false;return;}
   const isEdit = !!editId;
+  const oldTx = isEdit ? data.transactions.find(t=>String(t.id)===String(editId)) : null;
   const tx={
     id:editId||genId(),type:curType,amount:amt,
     name:isInc?(document.getElementById('inc-name').value||getInc(selInc).label):(document.getElementById('tx-name').value||getSub(selCat).label),
     category:isInc?selInc:selCat,
     date:isInc?document.getElementById('inc-date').value:document.getElementById('tx-date').value,
-    note:'',
+    note: oldTx ? (oldTx.note||'') : '',
   };
   if(isEdit){const i=data.transactions.findIndex(t=>String(t.id)===String(editId));if(i>=0)data.transactions[i]={...data.transactions[i],...tx};pushUpdateTx(tx);}
   else{data.transactions.push(tx);pushAddTx(tx);}
@@ -1842,10 +1991,11 @@ function directEdit(id){
 }
 
 function deleteTxById(id){
+  skipRecurOccurrence(data.transactions.find(t=>String(t.id)===String(id)));
   data.transactions=data.transactions.filter(t=>String(t.id)!==String(id));
   saveLocal();pushDeleteTx(id);toast('已刪除記錄');render(curPage);
 }
-function deleteTx(){const id=detailId;data.transactions=data.transactions.filter(t=>t.id!==id);saveLocal();pushDeleteTx(id);closeDM();toast('已刪除記錄');render(curPage);}
+function deleteTx(){const id=detailId;skipRecurOccurrence(data.transactions.find(t=>String(t.id)===String(id)));data.transactions=data.transactions.filter(t=>String(t.id)!==String(id));saveLocal();pushDeleteTx(id);closeDM();toast('已刪除記錄');render(curPage);}
 
 // ===== TOAST =====
 function toast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2200);}
@@ -1855,14 +2005,18 @@ function handleURL(){const p=new URLSearchParams(window.location.search);if(p.ha
 
 // ===== INIT =====
 updateLabels();
-pullFromSheets().then(()=>{
+(async()=>{
+  await flushOutbox();
+  if(outbox.length){ toast('有未同步記錄，已保留喺本機，連線後會自動重試'); }
+  else { await pullFromSheets(); }
   const removed = dedupeTransactions();
   recurGenerate();
   render(curPage);
   if(removed) toast(`已自動移除 ${removed} 筆重複記錄`);
-});
+})();
 renderTxPage();
 handleURL();
+if('serviceWorker' in navigator){ navigator.serviceWorker.register('sw.js').catch(()=>{}); }
 </script>
 </body>
 </html>
